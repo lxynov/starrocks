@@ -106,6 +106,13 @@ message PTransmitChunkResult {
     optional StatusPB status = 1;
     optional int64 receive_timestamp = 2; // Deprecated
     optional int64 receiver_post_process_time = 3;
+    // The fields below tell the sender how much of the rest of an RPC's time was spent on the receiver before it
+    // handled the request. A receiver that predates them leaves them unset.
+    // Nanoseconds between bRPC reading the request from the socket and calling the service method. Unset when the
+    // call did not come through a bRPC server.
+    optional int64 receiver_brpc_dispatch_time = 4;
+    // Nanoseconds the request waited in the receiver's RPC thread pool before it was handled.
+    optional int64 receiver_queue_time = 5;
 };
 
 message PTransmitRuntimeFilterForwardTarget {

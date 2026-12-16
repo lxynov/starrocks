@@ -348,6 +348,8 @@ Typical scenarios that can make Exchange Operator the bottleneck of a query:
 | PendingFinishTime | Elapsed time since the sink buffer began finishing, measured when the profile is updated; zero before finishing begins. A child of `WaitTime`, separate from the Pipeline-level counter of the same name. |
 | OverallTime | Total time for the entire transmission process, i.e., from sending the first data packet to confirming the correct reception of the last data packet. |
 | RpcAvgTime | Average time for RPC. |
+| RpcAvgReceiverDispatchTime | Average time on the receiver from bRPC reading a request from the socket until it calls the service. A child of `RpcAvgTime`. Reported only when the receiver reports its times. |
+| RpcAvgReceiverQueueTime | Average time a request waits in the receiver's RPC thread pool before it is handled. A child of `RpcAvgTime`. Reported only when the receiver reports its times. |
 | RpcCount | Total number of RPCs. |
 
 #### Exchange Source Operator

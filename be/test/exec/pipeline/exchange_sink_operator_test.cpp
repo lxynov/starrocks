@@ -20,6 +20,7 @@
 #include "exec/pipeline/exchange/exchange_sink_operator.h"
 
 #include <brpc/server.h>
+#include <bthread/bthread.h>
 #include <gtest/gtest.h>
 
 #include <atomic>
@@ -31,6 +32,7 @@
 #include "base/concurrency/countdown_latch.h"
 #include "base/testutil/assert.h"
 #include "base/testutil/sync_point.h"
+#include "base/time/time.h"
 #include "base/utility/defer_op.h"
 #include "column/binary_column.h"
 #include "column/chunk.h"
@@ -661,6 +663,16 @@ protected:
         }
     }
 
+    // Wait for something that another thread is about to make true.
+    template <typename Predicate>
+    static bool wait_until(Predicate predicate) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!predicate() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return predicate();
+    }
+
     std::string _saved_connection_type;
     std::string _saved_selection_policy;
     int32_t _saved_max_connections = 0;
@@ -1030,6 +1042,89 @@ TEST_P(SinkBufferStubLimitTest, least_loaded_limits_stubs_per_channel) {
 INSTANTIATE_TEST_SUITE_P(StubLimits, SinkBufferStubLimitTest,
                          testing::Values(std::make_tuple(2, size_t{2}, size_t{2}),
                                          std::make_tuple(0, size_t{4}, size_t{5})));
+
+// Replies to each transmit_chunk after a delay. With `report_receiver_times` it fills in what a receiver reports about
+// where the request spent its time on its side, as if the request had waited kDispatchTimeNs in bRPC and kQueueTimeNs
+// in the RPC thread pool before it was handled.
+class DelayedReplyInternalService : public starrocks::PInternalService {
+public:
+    static constexpr int64_t kDelayNs = 60'000'000;
+    static constexpr int64_t kDispatchTimeNs = 10'000'000;
+    static constexpr int64_t kQueueTimeNs = 20'000'000;
+
+    explicit DelayedReplyInternalService(bool report_receiver_times) : _report_receiver_times(report_receiver_times) {}
+
+    void transmit_chunk(google::protobuf::RpcController* /*controller*/,
+                        const starrocks::PTransmitChunkParams* /*request*/, starrocks::PTransmitChunkResult* response,
+                        google::protobuf::Closure* done) override {
+        bthread_usleep(kDelayNs / 1000);
+        response->mutable_status()->set_status_code(0);
+        response->set_receiver_post_process_time(0);
+        if (_report_receiver_times) {
+            response->set_receiver_brpc_dispatch_time(kDispatchTimeNs);
+            response->set_receiver_queue_time(kQueueTimeNs);
+        }
+        done->Run();
+    }
+
+private:
+    const bool _report_receiver_times;
+};
+
+class SinkBufferRpcTimeTest : public SinkBufferConnectionLoadTest, public testing::WithParamInterface<bool> {};
+
+// The profile tells how much of an RPC's time the request spent on the receiver before it was handled, when the
+// receiver reports it.
+TEST_P(SinkBufferRpcTimeTest, reports_where_rpc_time_goes) {
+    const bool report_receiver_times = GetParam();
+
+    brpc::Server server;
+    DelayedReplyInternalService service(report_receiver_times);
+    brpc::ServerOptions options;
+    options.num_threads = 2;
+    ASSERT_EQ(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
+    ASSERT_EQ(server.Start(0, &options), 0);
+    const int port = server.listen_address().port;
+    DeferOp stop_server([&] {
+        server.Stop(0);
+        server.Join();
+    });
+
+    auto dest_id = make_dest_id(/*lo*/ 5200);
+    auto buffer = make_remote_sink_buffer(port, dest_id);
+    buffer->incr_sinker(_runtime_state.get());
+    auto stub = std::make_shared<PInternalService_RecoverableStub>(server.listen_address(), "");
+    ASSERT_OK(stub->reset_channel());
+
+    auto request = make_request(dest_id, port, stub);
+    ASSERT_OK(buffer->add_request(request));
+    ASSERT_TRUE(wait_until([&] { return buffer->_rpc_count.load() == 1; }));
+    ASSERT_TRUE(wait_until([&] { return buffer->_total_in_flight_rpc.load() == 0; }));
+
+    RuntimeProfile profile("sink_buffer");
+    buffer->update_profile(&profile);
+    auto value_of = [&](const char* name) {
+        auto* counter = profile.get_counter(name);
+        EXPECT_NE(nullptr, counter) << name;
+        return counter != nullptr ? counter->value() : 0;
+    };
+
+    // The delay is a timer's, so allow it to be a little short.
+    constexpr int64_t kToleranceNs = 2'000'000;
+    EXPECT_GE(value_of("RpcAvgTime"), DelayedReplyInternalService::kDelayNs - kToleranceNs);
+
+    if (report_receiver_times) {
+        EXPECT_EQ(DelayedReplyInternalService::kDispatchTimeNs, value_of("RpcAvgReceiverDispatchTime"));
+        EXPECT_EQ(DelayedReplyInternalService::kQueueTimeNs, value_of("RpcAvgReceiverQueueTime"));
+    } else {
+        EXPECT_EQ(nullptr, profile.get_counter("RpcAvgReceiverDispatchTime"));
+        EXPECT_EQ(nullptr, profile.get_counter("RpcAvgReceiverQueueTime"));
+    }
+
+    cancel_and_wait({buffer});
+}
+
+INSTANTIATE_TEST_SUITE_P(ReceiverReports, SinkBufferRpcTimeTest, testing::Bool());
 
 // cancel_one_sinker() must be safe when there are no in-flight RPCs registered (the swap-and-reset
 // runs against a freshly initialized, empty bthread_id_list).

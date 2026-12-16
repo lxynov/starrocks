@@ -333,6 +333,8 @@ OLAP_SCANオペレーターに似ていますが、Iceberg/Hive/Hudi/Deltaなど
 | PendingFinishTime | シンクバッファが終了処理を開始してからプロファイル更新時点までの経過時間。終了処理の開始前はゼロ。`WaitTime` の子メトリックであり、Pipeline レベルの同名メトリックとは別に計測されます。 |
 | OverallTime | 転送プロセス全体の合計時間。つまり、最初のデータパケットの送信から最後のデータパケットの正常受信確認までの時間。 |
 | RpcAvgTime | RPCの平均時間。 |
+| RpcAvgReceiverDispatchTime | 受信側の bRPC がソケットからリクエストを読み取ってからサービスを呼び出すまでの平均時間。`RpcAvgTime` の子メトリック。受信側が自身の時間を報告する場合にのみ表示されます。 |
+| RpcAvgReceiverQueueTime | リクエストが受信側の RPC スレッドプールで処理を待機した平均時間。`RpcAvgTime` の子メトリック。受信側が自身の時間を報告する場合にのみ表示されます。 |
 | RpcCount | RPCの総数。 |
 
 #### エクスチェンジソースオペレーター

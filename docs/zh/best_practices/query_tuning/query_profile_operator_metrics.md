@@ -336,6 +336,8 @@ Exchange Operator 负责在 BE 节点之间传输数据。可以有几种交换�
 | PendingFinishTime | 从发送端缓冲区开始进入结束阶段到更新 Profile 时的经过时间；进入结束阶段前为零。属于 `WaitTime` 的子指标，与 Pipeline 级别的同名指标分别统计。 |
 | OverallTime | 整个传输过程的总时间，即从发送第一个数据包到确认最后一个数据包正确接收的时间。 |
 | RpcAvgTime | RPC 的平均时间。 |
+| RpcAvgReceiverDispatchTime | 接收端的 bRPC 从 socket 读到请求到调用服务的平均时间。属于 `RpcAvgTime` 的子指标。仅当接收端上报其耗时时才有该指标。 |
+| RpcAvgReceiverQueueTime | 请求在接收端的 RPC 线程池中等待处理的平均时间。属于 `RpcAvgTime` 的子指标。仅当接收端上报其耗时时才有该指标。 |
 | RpcCount | RPC 的总次数。 |
 
 #### Exchange Source Operator

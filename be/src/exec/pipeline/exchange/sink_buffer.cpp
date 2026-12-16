@@ -231,6 +231,23 @@ void SinkBuffer::update_profile(RuntimeProfile* profile) {
     COUNTER_SET(network_timer, _network_time());
     COUNTER_SET(overall_timer, _last_receive_time - _first_send_time);
 
+    // RpcAvgTime is an RPC's round trip without the time the receiver spent handling the request. When the receiver
+    // reports them, two of its parts are told apart, both spent on the receiver after bRPC read the request:
+    //   RpcAvgReceiverDispatchTime: from that read until bRPC called the service method, which includes waiting for a
+    //     free bRPC worker.
+    //   RpcAvgReceiverQueueTime: the request waiting in the receiver's RPC thread pool until it was handled.
+    // The rest of RpcAvgTime is spent outside the receiver's process or before bRPC read the request: the network,
+    // and the request or the response waiting unread in a socket buffer.
+    const int64_t breakdown_count = _rpc_breakdown_count.load();
+    if (breakdown_count > 0) {
+        RuntimeProfile::Counter* receiver_dispatch_timer =
+                ADD_CHILD_TIMER(profile, "RpcAvgReceiverDispatchTime", "RpcAvgTime");
+        RuntimeProfile::Counter* receiver_queue_timer =
+                ADD_CHILD_TIMER(profile, "RpcAvgReceiverQueueTime", "RpcAvgTime");
+        COUNTER_SET(receiver_dispatch_timer, _rpc_receiver_dispatch_time / breakdown_count);
+        COUNTER_SET(receiver_queue_timer, _rpc_receiver_queue_time / breakdown_count);
+    }
+
     // The most RPCs and bytes, from this or any other query or load, already in flight on the bRPC stub when this
     // exchange sent an RPC. These are peaks, so merge them like PeakRequestBytes rather than summing them across
     // instances.
@@ -335,15 +352,21 @@ void SinkBuffer::cancel_one_sinker(RuntimeState* const state) {
 }
 
 void SinkBuffer::_update_network_time(const TUniqueId& instance_id, const int64_t send_timestamp,
-                                      const int64_t receiver_post_process_time) {
+                                      const PTransmitChunkResult& result) {
     auto& context = sink_ctx(instance_id.lo);
     const int64_t get_response_timestamp = MonotonicNanos();
     _last_receive_time = get_response_timestamp;
     int32_t concurrency = context.num_in_flight_rpcs;
-    int64_t time_usage = get_response_timestamp - send_timestamp - receiver_post_process_time;
+    int64_t time_usage = get_response_timestamp - send_timestamp - result.receiver_post_process_time();
     context.network_time.update(time_usage, concurrency);
     _rpc_cumulative_time += time_usage;
     _rpc_count++;
+
+    if (result.has_receiver_queue_time()) {
+        _rpc_receiver_dispatch_time += std::max<int64_t>(result.receiver_brpc_dispatch_time(), 0);
+        _rpc_receiver_queue_time += std::max<int64_t>(result.receiver_queue_time(), 0);
+        _rpc_breakdown_count++;
+    }
 }
 
 void SinkBuffer::_process_send_window(const TUniqueId& instance_id, const int64_t sequence) {
@@ -530,7 +553,7 @@ Status SinkBuffer::_try_to_send_rpc(const TUniqueId& instance_id, const std::fun
                                             status.message());
             } else {
                 static_cast<void>(_try_to_send_rpc(ctx.instance_id, [&]() {
-                    _update_network_time(ctx.instance_id, ctx.send_timestamp, result.receiver_post_process_time());
+                    _update_network_time(ctx.instance_id, ctx.send_timestamp, result);
                     _process_send_window(ctx.instance_id, ctx.sequence);
                 }));
             }

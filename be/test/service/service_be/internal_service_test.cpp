@@ -14,7 +14,9 @@
 
 #include "service/service_be/internal_service.h"
 
+#include <brpc/channel.h>
 #include <brpc/controller.h>
+#include <brpc/server.h>
 #include <google/protobuf/descriptor.h>
 #include <gtest/gtest.h>
 
@@ -29,6 +31,7 @@
 #include <utility>
 
 #include "base/testutil/assert.h"
+#include "base/time/time.h"
 #include "base/utility/defer_op.h"
 #include "cache/datacache.h"
 #include "cache/disk_cache/test_cache_utils.h"
@@ -544,6 +547,85 @@ TEST_F(InternalServiceTest, test_get_load_replica_status) {
     MockClosure closure;
     service.get_load_replica_status(&cntl, &request, &response, &closure);
     ASSERT_EQ(1, response.replica_statuses_size());
+}
+
+namespace {
+// A transmit_chunk request for a fragment instance that has no receiver, which the stream manager accepts and drops.
+PTransmitChunkParams make_transmit_chunk_request_without_receiver() {
+    PTransmitChunkParams request;
+    request.mutable_finst_id()->set_hi(0x7472616e736d6974);
+    request.mutable_finst_id()->set_lo(0x6368756e6b);
+    request.set_node_id(1);
+    request.set_sender_id(0);
+    request.set_be_number(0);
+    request.set_eos(false);
+    request.set_sequence(0);
+    return request;
+}
+} // namespace
+
+// The response of transmit_chunk tells the sender how long the request waited in the RPC thread pool before it was
+// handled, so that the sender can tell this wait from network time.
+TEST_F(InternalServiceTest, test_transmit_chunk_reports_receiver_times) {
+    BackendInternalServiceImpl<PInternalService> service(ExecEnv::GetInstance(), nullptr, _load_channel_mgr.get());
+    const PTransmitChunkParams request = make_transmit_chunk_request_without_receiver();
+    PTransmitChunkResult response;
+    brpc::Controller cntl;
+    MockCountDownClosure closure;
+
+    const int64_t before_unix_ns = GetCurrentTimeNanos();
+    service.transmit_chunk(&cntl, &request, &response, &closure);
+    closure.wait();
+    const int64_t after_unix_ns = GetCurrentTimeNanos();
+
+    ASSERT_EQ(TStatusCode::OK, response.status().status_code());
+    ASSERT_TRUE(response.has_receiver_post_process_time());
+    EXPECT_GE(response.receiver_post_process_time(), 0);
+    ASSERT_TRUE(response.has_receiver_queue_time());
+    EXPECT_GE(response.receiver_queue_time(), 0);
+    EXPECT_LE(response.receiver_queue_time(), after_unix_ns - before_unix_ns);
+    // The handler was called directly, so there is no bRPC server that read the request from a socket.
+    EXPECT_FALSE(response.has_receiver_brpc_dispatch_time());
+}
+
+// When the request comes through a bRPC server, the response also tells how long bRPC took from reading the request
+// to calling the service.
+TEST_F(InternalServiceTest, test_transmit_chunk_reports_brpc_dispatch_time) {
+    BackendInternalServiceImpl<PInternalService> service(ExecEnv::GetInstance(), nullptr, _load_channel_mgr.get());
+    brpc::Server server;
+    brpc::ServerOptions options;
+    options.num_threads = 2;
+    ASSERT_EQ(0, server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE));
+    ASSERT_EQ(0, server.Start(0, &options));
+    DeferOp stop_server([&] {
+        server.Stop(0);
+        server.Join();
+    });
+
+    brpc::Channel channel;
+    butil::EndPoint endpoint;
+    ASSERT_EQ(0, butil::str2endpoint("127.0.0.1", server.listen_address().port, &endpoint));
+    ASSERT_EQ(0, channel.Init(endpoint, nullptr));
+    PInternalService_Stub stub(&channel);
+
+    const PTransmitChunkParams request = make_transmit_chunk_request_without_receiver();
+    PTransmitChunkResult response;
+    brpc::Controller cntl;
+    cntl.set_timeout_ms(10000);
+    const int64_t before_unix_ns = GetCurrentTimeNanos();
+    stub.transmit_chunk(&cntl, &request, &response, nullptr);
+    const int64_t after_unix_ns = GetCurrentTimeNanos();
+    ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+
+    ASSERT_EQ(TStatusCode::OK, response.status().status_code());
+    ASSERT_TRUE(response.has_receiver_queue_time());
+    EXPECT_GE(response.receiver_queue_time(), 0);
+    ASSERT_TRUE(response.has_receiver_brpc_dispatch_time());
+    EXPECT_GE(response.receiver_brpc_dispatch_time(), 0);
+    // All of the time the request spent on this side fits in the round trip.
+    EXPECT_LE(response.receiver_brpc_dispatch_time() + response.receiver_queue_time() +
+                      response.receiver_post_process_time(),
+              after_unix_ns - before_unix_ns);
 }
 
 } // namespace starrocks

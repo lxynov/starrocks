@@ -36,6 +36,7 @@
 
 #include <fmt/format.h>
 
+#include <algorithm>
 #include <atomic>
 #include <future>
 #include <memory>
@@ -187,7 +188,8 @@ template <typename T>
 void PInternalServiceImplBase<T>::transmit_chunk(google::protobuf::RpcController* cntl_base,
                                                  const PTransmitChunkParams* request, PTransmitChunkResult* response,
                                                  google::protobuf::Closure* done) {
-    auto task = [=]() { this->_transmit_chunk(cntl_base, request, response, done); };
+    const auto arrival = _transmit_chunk_arrival(cntl_base);
+    auto task = [=]() { this->_transmit_chunk(cntl_base, request, response, done, arrival); };
     if (!_exec_env->execution_services().query_rpc_pool->try_offer(std::move(task))) {
         ClosureGuard closure_guard(done);
         Status::ServiceUnavailable("submit transmit_chunk task failed").to_protobuf(response->mutable_status());
@@ -195,18 +197,40 @@ void PInternalServiceImplBase<T>::transmit_chunk(google::protobuf::RpcController
 }
 
 template <typename T>
+typename PInternalServiceImplBase<T>::TransmitChunkArrival PInternalServiceImplBase<T>::_transmit_chunk_arrival(
+        google::protobuf::RpcController* cntl_base) {
+    TransmitChunkArrival arrival;
+    arrival.service_entry_ns = MonotonicNanos();
+    // On the server side latency_us() counts from the read that completed the request, which bRPC only records for a
+    // call that came through one of its servers.
+    auto* cntl = static_cast<brpc::Controller*>(cntl_base);
+    if (cntl != nullptr && cntl->server() != nullptr) {
+        arrival.brpc_dispatch_ns = cntl->latency_us() * 1000;
+    }
+    return arrival;
+}
+
+template <typename T>
 void PInternalServiceImplBase<T>::_transmit_chunk(google::protobuf::RpcController* cntl_base,
                                                   const PTransmitChunkParams* request, PTransmitChunkResult* response,
-                                                  google::protobuf::Closure* done) {
+                                                  google::protobuf::Closure* done,
+                                                  const TransmitChunkArrival& arrival) {
     class WrapClosure : public google::protobuf::Closure {
     public:
-        WrapClosure(google::protobuf::Closure* done, PTransmitChunkResult* response)
-                : _done(done), _response(response) {}
+        WrapClosure(google::protobuf::Closure* done, PTransmitChunkResult* response,
+                    const TransmitChunkArrival& arrival)
+                : _done(done), _response(response), _arrival(arrival) {}
         ~WrapClosure() override = default;
         void Run() override {
             std::unique_ptr<WrapClosure> self_guard(this);
             const auto response_timestamp = MonotonicNanos();
             _response->set_receiver_post_process_time(response_timestamp - _receive_timestamp);
+            // The sender subtracts receiver_post_process_time from the round trip and reports the rest as network
+            // time. These tell it how much of that rest was spent on this side before the request was handled.
+            _response->set_receiver_queue_time(std::max<int64_t>(_receive_timestamp - _arrival.service_entry_ns, 0));
+            if (_arrival.brpc_dispatch_ns >= 0) {
+                _response->set_receiver_brpc_dispatch_time(_arrival.brpc_dispatch_ns);
+            }
             if (_done != nullptr) {
                 _done->Run();
             }
@@ -215,9 +239,10 @@ void PInternalServiceImplBase<T>::_transmit_chunk(google::protobuf::RpcControlle
     private:
         google::protobuf::Closure* _done;
         PTransmitChunkResult* _response;
+        const TransmitChunkArrival _arrival;
         const int64_t _receive_timestamp = MonotonicNanos();
     };
-    google::protobuf::Closure* wrapped_done = new WrapClosure(done, response);
+    google::protobuf::Closure* wrapped_done = new WrapClosure(done, response, arrival);
 
     auto begin_ts = MonotonicNanos();
     std::string transmit_info = "";
@@ -277,6 +302,7 @@ template <typename T>
 void PInternalServiceImplBase<T>::transmit_chunk_via_http(google::protobuf::RpcController* cntl_base,
                                                           const PHttpRequest* request, PTransmitChunkResult* response,
                                                           google::protobuf::Closure* done) {
+    const auto arrival = _transmit_chunk_arrival(cntl_base);
     auto task = [=]() {
         auto params = std::make_shared<PTransmitChunkParams>();
         auto get_params = [&]() -> Status {
@@ -307,7 +333,7 @@ void PInternalServiceImplBase<T>::transmit_chunk_via_http(google::protobuf::RpcC
             LOG(WARNING) << "transmit_data via http rpc failed, message=" << st.message();
             return;
         }
-        this->_transmit_chunk(cntl_base, params.get(), response, done);
+        this->_transmit_chunk(cntl_base, params.get(), response, done, arrival);
     };
     if (!_exec_env->execution_services().query_rpc_pool->try_offer(std::move(task))) {
         ClosureGuard closure_guard(done);

@@ -214,9 +214,21 @@ public:
                       PLookUpCloseResponse* response, google::protobuf::Closure* done) override;
 
 private:
+    // When a transmit_chunk request reached this service. Taken on the bRPC thread, before the request is queued to
+    // the query RPC thread pool, so that the response can tell the sender how long the request waited on each side
+    // of that queue.
+    struct TransmitChunkArrival {
+        // MonotonicNanos() when bRPC called the service method.
+        int64_t service_entry_ns = 0;
+        // Nanoseconds between bRPC reading the request from the socket and calling the service method, or -1 if the
+        // call did not come through a bRPC server.
+        int64_t brpc_dispatch_ns = -1;
+    };
+    static TransmitChunkArrival _transmit_chunk_arrival(::google::protobuf::RpcController* controller);
+
     void _transmit_chunk(::google::protobuf::RpcController* controller,
                          const ::starrocks::PTransmitChunkParams* request, ::starrocks::PTransmitChunkResult* response,
-                         ::google::protobuf::Closure* done);
+                         ::google::protobuf::Closure* done, const TransmitChunkArrival& arrival);
 
     void _transmit_runtime_filter(::google::protobuf::RpcController* controller,
                                   const ::starrocks::PTransmitRuntimeFilterParams* request,
